@@ -1,5 +1,17 @@
 export interface DowntifyConfig {
   url: string
+  username?: string
+  password?: string
+}
+
+interface DowntifyAuthStatus {
+  require_sign_in?: boolean
+  auth_disabled?: boolean
+  signed_in?: boolean
+  notice?: {
+    username?: string
+    password?: string
+  } | null
 }
 
 export interface DowntifySong {
@@ -69,10 +81,50 @@ export class DowntifyClient {
   private usingProxy = false
   private proxyAt = 0
   private proxyInfo: HubProxyInfo | null = null
+  private username?: string
+  private password?: string
+  private sessionCookie: string | null = null
+  private authPromise: Promise<void> | null = null
 
   constructor(config: DowntifyConfig, clientId: string) {
     this.baseUrl = (config.url || '').trim().replace(/\/+$/, '')
     this.clientId = clientId
+    this.username = config.username
+    this.password = config.password
+  }
+
+  private extractSessionCookie(headers: Record<string, unknown> | undefined): void {
+    const raw = headers?.['set-cookie']
+    const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : []
+    for (const entry of values) {
+      const match = String(entry).match(/downtify_session=([^;\s]+)/)
+      if (match) {
+        this.sessionCookie = `downtify_session=${match[1]}`
+        return
+      }
+    }
+  }
+
+  private async ensureAuth(force = false): Promise<void> {
+    if (!force && this.sessionCookie) return
+    if (this.authPromise) return this.authPromise
+
+    this.authPromise = (async () => {
+      try {
+        const auth = await this.requestRaw<DowntifyAuthStatus>('/api/auth/status')
+        if (auth?.auth_disabled || auth?.require_sign_in === false || auth?.signed_in) return
+        const username = this.username || auth?.notice?.username || 'admin'
+        const password = this.password || auth?.notice?.password || 'downtify'
+        await this.requestRaw('/api/auth/login', 'POST', undefined, { username, password })
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return
+        throw err
+      }
+    })().finally(() => {
+      this.authPromise = null
+    })
+
+    return this.authPromise
   }
 
   private async resolveProxy(): Promise<HubProxyInfo | null> {
@@ -107,13 +159,16 @@ export class DowntifyClient {
     data?: unknown,
     timeoutMs?: number
   ): Promise<{ ok: true; data: T } | { ok: false; networkError: boolean; status: number; error: string }> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (this.sessionCookie) headers['Cookie'] = this.sessionCookie
     const res = await window.api.net.request({
       url: `${this.baseUrl}/${cleanPath}${query}`,
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       data,
       timeout: timeoutMs
     })
+    this.extractSessionCookie((res as { headers?: Record<string, unknown> }).headers)
     if (res.ok) return { ok: true, data: res.data as T }
     return {
       ok: false,
@@ -132,21 +187,47 @@ export class DowntifyClient {
     timeoutMs?: number
   ): Promise<T> {
     const base = proxy.baseUrl.replace(/\/+$/, '')
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${proxy.apiToken}`
+    }
+    if (this.sessionCookie) headers['Cookie'] = this.sessionCookie
     const res = await window.api.net.request({
       url: `${base}/api/downtify/${cleanPath}${query}`,
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${proxy.apiToken}`
-      },
+      headers,
       data,
       timeout: timeoutMs
     })
+    this.extractSessionCookie((res as { headers?: Record<string, unknown> }).headers)
     if (!res.ok) throw new ApiError(res.error || `Erreur Downtify (${res.status})`, res.status)
     return res.data as T
   }
 
   private async request<T>(
+    path: string,
+    method = 'GET',
+    params?: Record<string, string>,
+    data?: unknown,
+    timeoutMs?: number,
+    forceDirectCheck = false
+  ): Promise<T> {
+    if (path !== '/api/version' && !path.startsWith('/api/auth/')) {
+      await this.ensureAuth()
+    }
+    try {
+      return await this.requestRaw<T>(path, method, params, data, timeoutMs, forceDirectCheck)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && path !== '/api/version' && !path.startsWith('/api/auth/')) {
+        this.sessionCookie = null
+        await this.ensureAuth(true)
+        return await this.requestRaw<T>(path, method, params, data, timeoutMs, forceDirectCheck)
+      }
+      throw err
+    }
+  }
+
+  private async requestRaw<T>(
     path: string,
     method = 'GET',
     params?: Record<string, string>,
@@ -204,6 +285,7 @@ export class DowntifyClient {
 
   async testConnection(): Promise<void> {
     await this.request<string>('/api/version', 'GET', undefined, undefined, undefined, true)
+    await this.ensureAuth(true)
   }
 
   async getQueue(): Promise<QueueItem[]> {

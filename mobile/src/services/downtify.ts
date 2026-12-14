@@ -7,8 +7,20 @@ export interface HubDowntifyProxy {
 
 export interface DowntifyConfig {
   url: string
+  username?: string
+  password?: string
   getHubProxy?: () => HubDowntifyProxy | null
   onTransportChange?: (viaHub: boolean) => void
+}
+
+interface DowntifyAuthStatus {
+  require_sign_in?: boolean
+  auth_disabled?: boolean
+  signed_in?: boolean
+  notice?: {
+    username?: string
+    password?: string
+  } | null
 }
 
 export interface DowntifySong {
@@ -66,11 +78,47 @@ export class DowntifyClient {
   private onTransportChange?: (viaHub: boolean) => void
   private usingHub = false
 
+  private username?: string
+  private password?: string
+  private sessionCookie: string | null = null
+  private authPromise: Promise<void> | null = null
+
   constructor(config: DowntifyConfig, clientId: string) {
     this.baseUrl = (config.url ?? '').trim().replace(/\/+$/, '')
     this.clientId = clientId
     this.getHubProxy = config.getHubProxy
     this.onTransportChange = config.onTransportChange
+    this.username = config.username
+    this.password = config.password
+  }
+
+  private extractSessionCookie(headers: Headers): void {
+    const raw = headers.get('set-cookie')
+    if (!raw) return
+    const match = raw.match(/downtify_session=([^;\s]+)/)
+    if (match) this.sessionCookie = `downtify_session=${match[1]}`
+  }
+
+  private async ensureAuth(force = false): Promise<void> {
+    if (!force && this.sessionCookie) return
+    if (this.authPromise) return this.authPromise
+
+    this.authPromise = (async () => {
+      try {
+        const auth = await this.requestRaw<DowntifyAuthStatus>('/api/auth/status')
+        if (auth?.auth_disabled || auth?.require_sign_in === false || auth?.signed_in) return
+        const username = this.username || auth?.notice?.username || 'admin'
+        const password = this.password || auth?.notice?.password || 'downtify'
+        await this.requestRaw('/api/auth/login', 'POST', undefined, { username, password })
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return
+        throw err
+      }
+    })().finally(() => {
+      this.authPromise = null
+    })
+
+    return this.authPromise
   }
 
   get isViaHub(): boolean {
@@ -108,6 +156,28 @@ export class DowntifyClient {
     data?: unknown,
     timeoutMs = 20000
   ): Promise<T> {
+    if (path !== '/api/version' && !path.startsWith('/api/auth/')) {
+      await this.ensureAuth()
+    }
+    try {
+      return await this.requestRaw<T>(path, method, params, data, timeoutMs)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401 && path !== '/api/version' && !path.startsWith('/api/auth/')) {
+        this.sessionCookie = null
+        await this.ensureAuth(true)
+        return await this.requestRaw<T>(path, method, params, data, timeoutMs)
+      }
+      throw err
+    }
+  }
+
+  private async requestRaw<T>(
+    path: string,
+    method = 'GET',
+    params?: Record<string, string>,
+    data?: unknown,
+    timeoutMs = 20000
+  ): Promise<T> {
     const cleanPath = path.startsWith('/') ? path : `/${path}`
     const query = params ? `?${new URLSearchParams(params).toString()}` : ''
     const body = data !== undefined ? JSON.stringify(data) : undefined
@@ -126,15 +196,19 @@ export class DowntifyClient {
 
       if (!skipLan) {
         try {
+          const lanHeaders: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (this.sessionCookie) lanHeaders['Cookie'] = this.sessionCookie
           const res = await fetchWithTimeout(
             `${this.baseUrl}${cleanPath}${query}`,
             {
               method,
-              headers: { 'Content-Type': 'application/json' },
+              headers: lanHeaders,
+              credentials: 'include',
               body
             },
             lanTimeout
           )
+          this.extractSessionCookie(res.headers)
           this.setUsingHub(false)
           if (!res.ok) throw new ApiError(`Erreur Downtify (${res.status})`, res.status)
           return this.parseResponse<T>(await res.text())
@@ -153,18 +227,22 @@ export class DowntifyClient {
     const hubBase = hub.baseUrl.replace(/\/+$/, '')
     let res: Response
     try {
+      const hubHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${hub.apiToken}`
+      }
+      if (this.sessionCookie) hubHeaders['Cookie'] = this.sessionCookie
       res = await fetchWithTimeout(
         `${hubBase}/api/downtify${cleanPath}${query}`,
         {
           method,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${hub.apiToken}`
-          },
+          headers: hubHeaders,
+          credentials: 'include',
           body
         },
         timeoutMs
       )
+      this.extractSessionCookie(res.headers)
     } catch (err) {
       throw new ApiError(err instanceof Error ? err.message : 'Serveur Hub injoignable', 0)
     }
@@ -175,6 +253,7 @@ export class DowntifyClient {
 
   async testConnection(): Promise<void> {
     await this.request<string>('/api/version', 'GET', undefined, undefined, 5000)
+    await this.ensureAuth(true)
   }
 
   async getQueue(): Promise<QueueItem[]> {

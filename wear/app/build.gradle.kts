@@ -29,8 +29,8 @@ android {
         minSdk = 30
         targetSdk = 36
         // Follows the version of the repository (major * 10000 + minor * 100 + patch).
-        versionCode = 30600
-        versionName = "3.6.0"
+        versionCode = 30601
+        versionName = "3.6.1"
     }
 
     signingConfigs {
